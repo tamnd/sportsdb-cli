@@ -1,62 +1,70 @@
 // Package sportsdb is the library behind the sportsdb command line:
-// the HTTP client, request shaping, and the typed data models for sportsdb.
+// the HTTP client, request shaping, and typed data models for TheSportsDB API
+// (https://www.thesportsdb.com/api/v1/json/3).
 //
-// The Client here is the spine every command shares. It sets a real
-// User-Agent, paces requests so a busy session stays polite, and retries the
-// transient failures (429 and 5xx) that any public site throws under load.
-// Build your endpoint calls and JSON decoding on top of it.
+// The API uses a free key (3) embedded in the URL path. No API key is needed
+// for the non-commercial free tier. The Client paces requests, sets a real
+// User-Agent, and retries transient failures (429 and 5xx).
 package sportsdb
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
-	"regexp"
-	"strings"
+	"net/url"
+	"sync"
 	"time"
 )
 
-// DefaultUserAgent identifies the client to sportsdb. A real, honest
-// User-Agent is both polite and the thing most likely to keep you unblocked.
-const DefaultUserAgent = "sportsdb/dev (+https://github.com/tamnd/sportsdb-cli)"
+// Host is the API hostname.
+const Host = "www.thesportsdb.com"
 
-// Host is the site this client talks to, and the host the URI driver in
-// domain.go claims. The scaffold points it at sportsdb.com; change it once you
-// know the real endpoints you want to read.
-const Host = "sportsdb.com"
+// BaseURL is the root every API request is built from.
+const BaseURL = "https://" + Host + "/api/v1/json/3"
 
-// BaseURL is the root every request is built from.
-const BaseURL = "https://" + Host
-
-// Client talks to sportsdb over HTTP.
-type Client struct {
-	HTTP      *http.Client
+// Config holds all tunable parameters for the Client.
+type Config struct {
+	BaseURL   string
 	UserAgent string
-	// Rate is the minimum gap between requests. Zero means no pacing.
-	Rate    time.Duration
-	Retries int
-
-	last time.Time
+	Rate      time.Duration
+	Timeout   time.Duration
+	Retries   int
 }
 
-// NewClient returns a Client with sensible defaults: a 30s timeout, a 200ms
-// minimum gap between requests, and five retries on transient errors.
-func NewClient() *Client {
-	return &Client{
-		HTTP:      &http.Client{Timeout: 30 * time.Second},
-		UserAgent: DefaultUserAgent,
+// DefaultConfig returns a Config with sensible defaults for TheSportsDB free tier.
+func DefaultConfig() Config {
+	return Config{
+		BaseURL:   BaseURL,
+		UserAgent: "sportsdb-cli/0.1.0 (github.com/tamnd/sportsdb-cli)",
 		Rate:      200 * time.Millisecond,
-		Retries:   5,
+		Timeout:   30 * time.Second,
+		Retries:   3,
 	}
 }
 
-// Get fetches url and returns the response body. It paces and retries according
-// to the client's settings. The caller owns nothing extra; the body is read
-// fully and closed here.
-func (c *Client) Get(ctx context.Context, url string) ([]byte, error) {
+// Client talks to TheSportsDB API over HTTP.
+type Client struct {
+	cfg  Config
+	http *http.Client
+	mu   sync.Mutex
+	last time.Time
+}
+
+// NewClient returns a Client configured with cfg.
+func NewClient(cfg Config) *Client {
+	return &Client{
+		cfg:  cfg,
+		http: &http.Client{Timeout: cfg.Timeout},
+	}
+}
+
+// get fetches a path relative to cfg.BaseURL and returns the response body.
+func (c *Client) get(ctx context.Context, path string) ([]byte, error) {
+	rawURL := c.cfg.BaseURL + path
 	var lastErr error
-	for attempt := 0; attempt <= c.Retries; attempt++ {
+	for attempt := 0; attempt <= c.cfg.Retries; attempt++ {
 		if attempt > 0 {
 			select {
 			case <-ctx.Done():
@@ -64,7 +72,7 @@ func (c *Client) Get(ctx context.Context, url string) ([]byte, error) {
 			case <-time.After(backoff(attempt)):
 			}
 		}
-		body, retry, err := c.do(ctx, url)
+		body, retry, err := c.do(ctx, rawURL)
 		if err == nil {
 			return body, nil
 		}
@@ -73,30 +81,27 @@ func (c *Client) Get(ctx context.Context, url string) ([]byte, error) {
 			return nil, err
 		}
 	}
-	return nil, fmt.Errorf("get %s: %w", url, lastErr)
+	return nil, fmt.Errorf("sportsdb: all %d attempts failed: %w", c.cfg.Retries+1, lastErr)
 }
 
-func (c *Client) do(ctx context.Context, url string) (body []byte, retry bool, err error) {
+func (c *Client) do(ctx context.Context, rawURL string) ([]byte, bool, error) {
 	c.pace()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, false, err
 	}
-	req.Header.Set("User-Agent", c.UserAgent)
-
-	resp, err := c.HTTP.Do(req)
+	req.Header.Set("User-Agent", c.cfg.UserAgent)
+	resp, err := c.http.Do(req)
 	if err != nil {
 		return nil, true, err
 	}
 	defer func() { _ = resp.Body.Close() }()
-
 	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
-		return nil, true, fmt.Errorf("http %d", resp.StatusCode)
+		return nil, true, fmt.Errorf("sportsdb: HTTP %d", resp.StatusCode)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, false, fmt.Errorf("http %d", resp.StatusCode)
+		return nil, false, fmt.Errorf("sportsdb: HTTP %d", resp.StatusCode)
 	}
-
 	b, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, true, err
@@ -104,12 +109,13 @@ func (c *Client) do(ctx context.Context, url string) (body []byte, retry bool, e
 	return b, false, nil
 }
 
-// pace blocks until at least Rate has passed since the previous request.
 func (c *Client) pace() {
-	if c.Rate <= 0 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.cfg.Rate <= 0 {
 		return
 	}
-	if wait := c.Rate - time.Since(c.last); wait > 0 {
+	if wait := c.cfg.Rate - time.Since(c.last); wait > 0 {
 		time.Sleep(wait)
 	}
 	c.last = time.Now()
@@ -123,78 +129,221 @@ func backoff(attempt int) time.Duration {
 	return d
 }
 
-// Page is the scaffold's one example record: a single page, addressed by the
-// path that names it on sportsdb.com. It is a stand-in for the typed records you
-// will model from the real sportsdb endpoints. The kit struct tags make it
-// addressable as a resource URI (see domain.go): ID is the URI id, and Body is
-// the long text `sportsdb cat` and the Markdown export print.
-type Page struct {
-	ID    string `json:"id" kit:"id"`
-	URL   string `json:"url"`
-	Title string `json:"title,omitempty"`
-	Body  string `json:"body,omitempty" kit:"body"`
+// --- wire types (API response nesting, unexported) ---
+
+type wireTeam struct {
+	IDTeam           string `json:"idTeam"`
+	StrTeam          string `json:"strTeam"`
+	StrSport         string `json:"strSport"`
+	StrLeague        string `json:"strLeague"`
+	IntFormedYear    string `json:"intFormedYear"`
+	StrCountry       string `json:"strCountry"`
+	StrDescriptionEN string `json:"strDescriptionEN"`
 }
 
-// GetPage fetches one page by its path (for example "wiki/Go") and returns it as
-// a record. The scaffold keeps a plain-text preview of the response as the body;
-// replace the parsing with the real fields once you know the endpoint's shape.
-func (c *Client) GetPage(ctx context.Context, path string) (*Page, error) {
-	path = strings.Trim(path, "/")
-	url := BaseURL + "/" + path
-	body, err := c.Get(ctx, url)
+type wirePlayer struct {
+	IDPlayer       string `json:"idPlayer"`
+	StrPlayer      string `json:"strPlayer"`
+	StrTeam        string `json:"strTeam"`
+	StrNationality string `json:"strNationality"`
+	DateBorn       string `json:"dateBorn"`
+	StrPosition    string `json:"strPosition"`
+}
+
+type wireLeague struct {
+	IDLeague      string `json:"idLeague"`
+	StrLeague     string `json:"strLeague"`
+	StrSport      string `json:"strSport"`
+	StrCountry    string `json:"strCountry"`
+	IntFormedYear string `json:"intFormedYear"`
+}
+
+type wireEvent struct {
+	IDEvent      string `json:"idEvent"`
+	StrEvent     string `json:"strEvent"`
+	StrHomeTeam  string `json:"strHomeTeam"`
+	StrAwayTeam  string `json:"strAwayTeam"`
+	DateEvent    string `json:"dateEvent"`
+	IntHomeScore string `json:"intHomeScore"`
+	IntAwayScore string `json:"intAwayScore"`
+}
+
+type wireSport struct {
+	IDSport  string `json:"idSport"`
+	StrSport string `json:"strSport"`
+}
+
+// --- API methods ---
+
+// SearchTeams searches for teams by name query.
+func (c *Client) SearchTeams(ctx context.Context, query string) ([]Team, error) {
+	path := "/searchteams.php?t=" + url.QueryEscape(query)
+	body, err := c.get(ctx, path)
 	if err != nil {
 		return nil, err
 	}
-	return &Page{ID: path, URL: url, Title: path, Body: pageText(body)}, nil
-}
-
-// PageLinks fetches a page and returns the same-host pages it links to, as page
-// stubs. It shows the member-listing pattern the URI driver relies on: every
-// stub carries enough (an id and a URL) to be addressed and followed on its own.
-func (c *Client) PageLinks(ctx context.Context, path string, limit int) ([]*Page, error) {
-	path = strings.Trim(path, "/")
-	body, err := c.Get(ctx, BaseURL+"/"+path)
-	if err != nil {
-		return nil, err
+	var resp struct {
+		Teams []wireTeam `json:"teams"`
 	}
-	var out []*Page
-	seen := map[string]bool{}
-	for _, p := range linkPaths(body) {
-		if seen[p] {
-			continue
-		}
-		seen[p] = true
-		out = append(out, &Page{ID: p, URL: BaseURL + "/" + p})
-		if limit > 0 && len(out) >= limit {
-			break
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, fmt.Errorf("sportsdb: parse teams: %w", err)
+	}
+	if resp.Teams == nil {
+		return nil, nil
+	}
+	out := make([]Team, len(resp.Teams))
+	for i, w := range resp.Teams {
+		out[i] = Team{
+			ID:          w.IDTeam,
+			Name:        w.StrTeam,
+			Sport:       w.StrSport,
+			League:      w.StrLeague,
+			Country:     w.StrCountry,
+			FormedYear:  w.IntFormedYear,
+			Description: w.StrDescriptionEN,
+			URL:         "https://" + Host + "/team/" + w.IDTeam,
 		}
 	}
 	return out, nil
 }
 
-var (
-	hrefRE = regexp.MustCompile(`href="(/[^":#?]+)"`)
-	tagRE  = regexp.MustCompile(`<[^>]+>`)
-)
-
-// linkPaths pulls the relative link targets out of an HTML response, so a list
-// op can turn each into an addressable page stub.
-func linkPaths(body []byte) []string {
-	var out []string
-	for _, m := range hrefRE.FindAllSubmatch(body, -1) {
-		if p := strings.Trim(string(m[1]), "/"); p != "" {
-			out = append(out, p)
+// SearchPlayers searches for players by name query.
+func (c *Client) SearchPlayers(ctx context.Context, query string) ([]Player, error) {
+	path := "/searchplayers.php?p=" + url.QueryEscape(query)
+	body, err := c.get(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	var resp struct {
+		Player []wirePlayer `json:"player"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, fmt.Errorf("sportsdb: parse players: %w", err)
+	}
+	if resp.Player == nil {
+		return nil, nil
+	}
+	out := make([]Player, len(resp.Player))
+	for i, w := range resp.Player {
+		out[i] = Player{
+			ID:          w.IDPlayer,
+			Name:        w.StrPlayer,
+			Team:        w.StrTeam,
+			Nationality: w.StrNationality,
+			BirthDate:   w.DateBorn,
+			Position:    w.StrPosition,
+			URL:         "https://" + Host + "/player/" + w.IDPlayer,
 		}
 	}
-	return out
+	return out, nil
 }
 
-// pageText reduces an HTML response to a short plain-text preview, a stand-in
-// for the typed extract a real endpoint would hand you.
-func pageText(body []byte) string {
-	s := strings.Join(strings.Fields(tagRE.ReplaceAllString(string(body), " ")), " ")
-	if len(s) > 500 {
-		s = s[:500]
+// ListLeagues returns all available leagues.
+func (c *Client) ListLeagues(ctx context.Context) ([]League, error) {
+	body, err := c.get(ctx, "/all_leagues.php")
+	if err != nil {
+		return nil, err
 	}
-	return s
+	var resp struct {
+		Leagues []wireLeague `json:"leagues"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, fmt.Errorf("sportsdb: parse leagues: %w", err)
+	}
+	if resp.Leagues == nil {
+		return nil, nil
+	}
+	out := make([]League, len(resp.Leagues))
+	for i, w := range resp.Leagues {
+		out[i] = League{
+			ID:         w.IDLeague,
+			Name:       w.StrLeague,
+			Sport:      w.StrSport,
+			Country:    w.StrCountry,
+			FormedYear: w.IntFormedYear,
+			URL:        "https://" + Host + "/league/" + w.IDLeague,
+		}
+	}
+	return out, nil
+}
+
+// GetLeague returns a single league by ID.
+func (c *Client) GetLeague(ctx context.Context, id string) (*League, error) {
+	path := "/lookupleague.php?id=" + url.QueryEscape(id)
+	body, err := c.get(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	var resp struct {
+		Leagues []wireLeague `json:"leagues"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, fmt.Errorf("sportsdb: parse league: %w", err)
+	}
+	if len(resp.Leagues) == 0 {
+		return nil, fmt.Errorf("sportsdb: league %s not found", id)
+	}
+	w := resp.Leagues[0]
+	return &League{
+		ID:         w.IDLeague,
+		Name:       w.StrLeague,
+		Sport:      w.StrSport,
+		Country:    w.StrCountry,
+		FormedYear: w.IntFormedYear,
+		URL:        "https://" + Host + "/league/" + w.IDLeague,
+	}, nil
+}
+
+// ListEvents returns events for a league season.
+func (c *Client) ListEvents(ctx context.Context, leagueID, season string) ([]Event, error) {
+	path := "/eventsseason.php?id=" + url.QueryEscape(leagueID) + "&s=" + url.QueryEscape(season)
+	body, err := c.get(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	var resp struct {
+		Events []wireEvent `json:"events"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, fmt.Errorf("sportsdb: parse events: %w", err)
+	}
+	if resp.Events == nil {
+		return nil, nil
+	}
+	out := make([]Event, len(resp.Events))
+	for i, w := range resp.Events {
+		out[i] = Event{
+			ID:        w.IDEvent,
+			Name:      w.StrEvent,
+			HomeTeam:  w.StrHomeTeam,
+			AwayTeam:  w.StrAwayTeam,
+			Date:      w.DateEvent,
+			HomeScore: w.IntHomeScore,
+			AwayScore: w.IntAwayScore,
+			URL:       "https://" + Host + "/event/" + w.IDEvent,
+		}
+	}
+	return out, nil
+}
+
+// ListSports returns all available sports.
+func (c *Client) ListSports(ctx context.Context) ([]Sport, error) {
+	body, err := c.get(ctx, "/all_sports.php")
+	if err != nil {
+		return nil, err
+	}
+	var resp struct {
+		Sports []wireSport `json:"sports"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, fmt.Errorf("sportsdb: parse sports: %w", err)
+	}
+	if resp.Sports == nil {
+		return nil, nil
+	}
+	out := make([]Sport, len(resp.Sports))
+	for i, w := range resp.Sports {
+		out[i] = Sport{ID: w.IDSport, Name: w.StrSport}
+	}
+	return out, nil
 }
